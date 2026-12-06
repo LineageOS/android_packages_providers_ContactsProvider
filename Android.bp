@@ -21,9 +21,12 @@ android_app {
         "com.android.vcard",
         "contactsprovider_flags_java_lib",
         "guava",
+        "android.permission.flags-aconfig-java",
         "android.content.pm.flags-aconfig-java",
         "android.provider.flags-aconfig-java",
         "android.app.privatecompute.flags-aconfig-java",
+        "android.app.flags-aconfig-java",
+        "android.security.flags-aconfig-java",
     ],
 
     // The Jacoco tool analyzes code coverage when running unit tests on the
@@ -43,6 +46,8 @@ android_app {
     },
     flags_packages: [
         "android.content.flags-aconfig",
+        "android.provider.flags-aconfig",
+        "android.security.flags-aconfig",
         "contactsprovider_flags",
     ],
 }
@@ -72,16 +77,11 @@ java_aconfig_library {
     aconfig_declarations: "contactsprovider_flags",
 }
 
-java_library {
+java_stats_log_library {
     name: "contactsprovider_statslog_java_lib",
-    srcs: [":statslog-contactsprovider-java-gen"],
-}
-
-genrule {
-    name: "statslog-contactsprovider-java-gen",
-    tools: ["stats-log-api-gen"],
-    cmd: "$(location stats-log-api-gen) --java $(out) --module contactsprovider " +
-        "--javaPackage com.android.providers.contacts.util --javaClass ContactsProviderStatsLog " +
-        "--nonStatic",
-    out: ["com/android/providers/contacts/util/ContactsProviderStatsLog.java"],
+    module_name: "contactsprovider",
+    package_name: "com.android.providers.contacts.util",
+    class_name: "ContactsProviderStatsLog",
+    non_static: true,
+    sdk_version: "system_current",
 }

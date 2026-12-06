@@ -11,6 +11,7 @@ android_test {
         "androidx.test.rules",
         "androidx.test.core",
         "androidx.test.ext.junit",
+        "truth",
         "androidx.test.uiautomator_uiautomator",
         "mockito-target-minus-junit4",
         "flag-junit",
@@ -21,6 +22,8 @@ android_test {
         "StatsdTestUtils",
         "statsdprotolite",
         "compatibility-device-util-axt",
+        "android.app.flags-aconfig-java",
+        "android.security.flags-aconfig-java",
     ],
     libs: [
         "android.test.runner.stubs.system",

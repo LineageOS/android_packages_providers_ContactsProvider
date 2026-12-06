@@ -13,31 +13,212 @@
  * See the License for the specific language governing permissions and
  * limitations under the License
  */
-package com.android.providers.contacts;
+package com.android.providers.contacts.people;
 
+import android.annotation.NonNull;
+import android.annotation.Nullable;
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Process;
+import android.util.Log;
 
+import com.android.providers.contacts.people.core.PeopleCacheDao;
+import com.android.providers.contacts.people.core.PeopleDirectoryQueryDispatcher;
+import com.android.providers.contacts.people.core.SinglePeopleDirectoryQuerier;
+import com.android.providers.contacts.people.directory.PeopleDirectoryManager;
+import com.android.providers.contacts.people.maintenance.PeopleMaintenanceFactory;
+import com.android.providers.contacts.people.maintenance.PeopleMaintenanceJobAdapter;
+import com.android.providers.contacts.people.maintenance.PeopleMaintenanceOrchestrator;
+import com.android.providers.contacts.people.notification.NotificationDependencyManager;
+import com.android.providers.contacts.people.prefetch.CallLogsReader;
+import com.android.providers.contacts.people.prefetch.ContactsReader;
+import com.android.providers.contacts.util.NeededForTesting;
+
+import java.io.FileDescriptor;
+import java.io.PrintWriter;
+import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The {@link ContentProvider} that acts as a centralized hub for people-related data in the Android
+ * system.
+ *
+ * <p>It orchestrates discovery of third-party "People Directories" and provides a unified,
+ * read-only interface for clients to query person and group information across all available
+ * sources.
+ */
+@NeededForTesting
 public class PeopleProvider extends ContentProvider {
+    private static final String TAG = "PeopleProvider";
+
+    private PeopleProviderDelegate mDelegate;
+    private PeopleMaintenanceJobAdapter mJobAdapter;
+    private ScheduledExecutorService mDirectoryExecutor;
+
     @Override
     public boolean onCreate() {
-        return true;
+        if (Log.isLoggable(TAG, Log.INFO)) {
+            Log.i(TAG, "PeopleProvider.onCreate called");
+        }
+        Context context = Objects.requireNonNull(getContext());
+
+        // Create executors
+        mDirectoryExecutor = Executors.newSingleThreadScheduledExecutor();
+
+        // Create dependencies for the delegate
+        PeopleCacheDao cacheDao = PeopleCacheDao.getInstance(context);
+        PeopleDirectoryManager directoryManager =
+                new PeopleDirectoryManager(context, cacheDao);
+        SinglePeopleDirectoryQuerier singleDirectoryQuerier =
+                new SinglePeopleDirectoryQuerier(context, directoryManager, cacheDao);
+        NotificationDependencyManager notificationDependencyManager =
+                new NotificationDependencyManager(
+                        context.getContentResolver(),
+                        PeopleProviderDefaults.MAX_NOTIFICATION_URIS);
+        CallLogsReader callLogsReader = new CallLogsReader(context.getContentResolver());
+        ContactsReader contactsReader = new ContactsReader(context.getContentResolver());
+
+        PeopleMaintenanceOrchestrator orchestrator =
+                PeopleMaintenanceFactory.create(
+                        context,
+                        directoryManager,
+                        singleDirectoryQuerier,
+                        notificationDependencyManager,
+                        callLogsReader,
+                        contactsReader,
+                        cacheDao,
+                        mDirectoryExecutor,
+                        PeopleProviderDefaults.TARGETED_SYNC_DEBOUNCE_DELAY_MS,
+                        PeopleProviderDefaults.REFRESH_COOLDOWN_MS,
+                        PeopleProviderDefaults.CACHE_TTL_MS,
+                        PeopleProviderDefaults.DATABASE_READ_CHUNK_SIZE,
+                        PeopleProviderDefaults.MAX_BINDER_TRANSACTION_CHUNK_SIZE);
+
+        PeopleDirectoryQueryDispatcher queryDispatcher =
+                new PeopleDirectoryQueryDispatcher(
+                        singleDirectoryQuerier,
+                        notificationDependencyManager,
+                        orchestrator);
+
+        mJobAdapter = orchestrator.getJobAdapter();
+
+        mDelegate =
+                new PeopleProviderDelegate(
+                        context,
+                        directoryManager,
+                        singleDirectoryQuerier,
+                        notificationDependencyManager,
+                        cacheDao,
+                        queryDispatcher,
+                        orchestrator,
+                        mDirectoryExecutor,
+                        PeopleProviderDefaults::getDiscoverDirectoriesDebounceDelayMs,
+                        PeopleProviderDefaults::getContentChangesDebounceMs);
+
+        return mDelegate.onCreate();
+    }
+
+    @Override
+    public void shutdown() {
+        Log.i(TAG, "PeopleProvider.shutdown called");
+        super.shutdown();
+        if (mDelegate != null) {
+            mDelegate.shutdown();
+        }
+        if (mDirectoryExecutor != null) {
+            mDirectoryExecutor.shutdown();
+        }
+        try {
+            if (mDirectoryExecutor != null
+                    && !mDirectoryExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
+                mDirectoryExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            Log.w(TAG, "Interrupted while awaiting executor shutdown", e);
+            if (mDirectoryExecutor != null) {
+                mDirectoryExecutor.shutdownNow();
+            }
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Nullable
+    @Override
+    public Cursor query(
+            @NonNull Uri uri,
+            @Nullable String[] projection,
+            @Nullable String selection,
+            @Nullable String[] selectionArgs,
+            @Nullable String sortOrder) {
+        throw new UnsupportedOperationException(
+                "Use query with Bundle arguments (query(Uri, String[], Bundle, CancellationSignal))"
+                        + " instead.");
+    }
+
+    @Nullable
+    private String getCallingPackageOrSelf() {
+        String callingPackage = getCallingPackage();
+        if (callingPackage == null && Binder.getCallingPid() == Process.myPid()) {
+            Context context = getContext();
+            return context != null ? context.getPackageName() : null;
+        }
+        return callingPackage;
     }
 
     @Override
     public Cursor query(
-            Uri uri,
-            String[] projection,
-            String selection,
-            String[] selectionArgs,
-            String sortOrder) {
-        return null;
+            @NonNull Uri uri,
+            @Nullable String[] projection,
+            @Nullable Bundle queryArgs,
+            @Nullable CancellationSignal cancellationSignal) {
+        String callingPackage = getCallingPackageOrSelf();
+        if (callingPackage == null) {
+            Log.e(TAG, "query() failed: cannot resolve calling package name");
+            throw new SecurityException("Cannot resolve calling package name.");
+        }
+        return mDelegate.query(callingPackage, uri, projection, queryArgs, cancellationSignal);
     }
 
     @Override
-    public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
+    public boolean refresh(
+            @NonNull Uri uri,
+            @Nullable Bundle extras,
+            @Nullable CancellationSignal cancellationSignal) {
+        String callingPackage = getCallingPackageOrSelf();
+        if (callingPackage == null) {
+            Log.e(TAG, "refresh() failed: cannot resolve calling package name");
+            throw new SecurityException("Cannot resolve calling package name.");
+        }
+        return mDelegate.refresh(callingPackage, uri, extras, cancellationSignal);
+    }
+
+    @Override
+    public String getType(Uri uri) {
+        return mDelegate.getType(uri);
+    }
+
+    @Nullable
+    @Override
+    public Bundle call(@NonNull String method, @Nullable String arg, @Nullable Bundle extras) {
+        String callingPackage = getCallingPackageOrSelf();
+        if (callingPackage == null) {
+            Log.e(TAG, "call() failed: cannot resolve calling package name");
+            throw new SecurityException("Cannot resolve calling package name.");
+        }
+
+        return mDelegate.call(callingPackage, method, arg, extras);
+    }
+
+    @Override
+    public Uri insert(Uri uri, ContentValues values) {
         throw new UnsupportedOperationException();
     }
 
@@ -47,12 +228,19 @@ public class PeopleProvider extends ContentProvider {
     }
 
     @Override
-    public Uri insert(Uri uri, ContentValues values) {
+    public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
         throw new UnsupportedOperationException();
     }
 
     @Override
-    public String getType(Uri uri) {
-        return null;
+    public void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
+        if (mDelegate != null) {
+            mDelegate.dump(fd, writer, args);
+        }
+    }
+
+    @NonNull
+    public PeopleMaintenanceJobAdapter getJobAdapter() {
+        return mJobAdapter;
     }
 }

@@ -36,6 +36,7 @@ public class ContactsPermissions {
     private ContactsPermissions() {
     }
 
+    @SuppressWarnings("AndroidFrameworkRequiresPermission")
     public static boolean hasCallerOrSelfPermission(Context context, String permission) {
         boolean ok = false;
 
@@ -46,11 +47,17 @@ public class ContactsPermissions {
                     == PackageManager.PERMISSION_GRANTED;
         }
         if (DEBUG) {
-            Log.d(TAG, "hasCallerOrSelfPermission: "
-                    + " perm=" + permission
-                    + " caller=" + Binder.getCallingPid()
-                    + " self=" + Process.myPid()
-                    + " ok=" + ok);
+            Log.d(
+                    TAG,
+                    "hasCallerOrSelfPermission: "
+                            + " perm="
+                            + permission
+                            + " caller="
+                            + Binder.getCallingPid()
+                            + " self="
+                            + Process.myPid()
+                            + " ok="
+                            + ok);
         }
         return ok;
     }

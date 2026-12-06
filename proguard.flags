@@ -10,8 +10,11 @@
 # Any class or method annotated with NeededForTesting.
 # TODO(b/373579455): Evaluate if <init> needs to be kept.
 -keep @com.android.providers.contacts.util.NeededForTesting class * {
-  void <init>();
+  *;
 }
 -keepclassmembers class * {
   @com.android.providers.contacts.util.NeededForTesting *;
 }
+
+# TODO: b/461859503 - Remove after development is complete.
+-keep class com.android.providers.contacts.people.maintenance.** { *; }

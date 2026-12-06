@@ -44,15 +44,6 @@ flag {
     bug: "382359013"
 }
 flag {
-   name: "log_contact_save_invalid_account_error"
-   namespace: "contacts"
-   description: "Log the error of saving contacts to invalid account"
-   bug: "399412962"
-   metadata {
-       purpose: PURPOSE_BUGFIX
-   }
-}
-flag {
    name: "log_call_method"
    namespace: "contacts"
    description: "Log the call method"
@@ -86,20 +77,12 @@ flag {
    }
 }
 flag {
-   name: "enforce_strict_sql_checks"
-   namespace: "profile_experiences"
-   description: "Enforces strict sql checks for callers without READ_CONTACTS permission"
-   bug: "484953293"
-   metadata {
-       purpose: PURPOSE_BUGFIX
-   }
-}
-flag {
-    name: "enable_people_provider"
-    namespace: "contacts"
-    description: "Enables PeopleProvider so that it responds to queries"
-    bug: "461859503"
+    name: "optimize_low_ram_database_ops"
+    namespace: "profile_experiences"
+    description: "Optimize database operations including dangling contacts cleanup query, deleted contacts logs deletion, and background task retries to prevent lockups on low-RAM devices."
+    bug: "382602035"
     metadata {
-       purpose: PURPOSE_FEATURE
-   }
+        purpose: PURPOSE_BUGFIX
+    }
 }
+

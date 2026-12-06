@@ -108,6 +108,7 @@ import com.android.providers.contacts.util.PropertyUtils;
 import java.io.PrintWriter;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -155,7 +156,7 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
      *   1800-1899 C
      * </pre>
      */
-    static final int DATABASE_VERSION = 1800;
+    static final int DATABASE_VERSION = 1802;
     private static final int MINIMUM_SUPPORTED_VERSION = 700;
 
     @VisibleForTesting
@@ -181,6 +182,13 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
     private static final int SIMPLE_FIELD_MAX_SIZE_DEFAULT = 10 * 1024;
     private static final String SIMPLE_FIELD_MAX_SIZE_KEY = "simple_field_max_size";
     private static volatile Integer sSimpleFieldMaxSizeCached = null;
+
+    @VisibleForTesting
+    static final int SORT_KEY_CLEAN_FAST_PATH_LENGTH = 128;
+    @VisibleForTesting
+    static final int MAX_CONSECUTIVE_COMBINING_MARKS = 5;
+    @VisibleForTesting
+    static final int MAX_SORT_KEY_BASE_CHARACTERS = 512;
 
     private static final long DEVICE_CONFIG_CACHE_EXPIRATION_MS = 1 * 60 * 60 * 1000; // 1 hour
     private static volatile long sDeviceConfigCacheExpirationElapsedTime;
@@ -451,6 +459,8 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 + Contacts.PHOTO_FILE_ID;
 
         public static final String CONCRETE_STARRED = Tables.CONTACTS + "." + Contacts.STARRED;
+        String CONCRETE_COLOR = Tables.CONTACTS + "." + Contacts.COLOR;
+        String CONCRETE_COLOR_FLAGS = Tables.CONTACTS + "." + Contacts.COLOR_FLAGS;
         public static final String CONCRETE_PINNED = Tables.CONTACTS + "." + Contacts.PINNED;
         public static final String CONCRETE_CUSTOM_RINGTONE = Tables.CONTACTS + "."
                 + Contacts.CUSTOM_RINGTONE;
@@ -498,6 +508,10 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 Tables.RAW_CONTACTS + "." + RawContacts.STARRED;
         public static final String CONCRETE_PINNED =
                 Tables.RAW_CONTACTS + "." + RawContacts.PINNED;
+        String CONCRETE_COLOR =
+                Tables.RAW_CONTACTS + "." + RawContacts.COLOR;
+        String CONCRETE_COLOR_FLAGS =
+                Tables.RAW_CONTACTS + "." + RawContacts.COLOR_FLAGS;
 
         public static final String CONCRETE_METADATA_DIRTY =
                 Tables.RAW_CONTACTS + "." + RawContacts.METADATA_DIRTY;
@@ -1282,6 +1296,8 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
 
                 Contacts.STARRED + " INTEGER NOT NULL DEFAULT 0," +
                 Contacts.PINNED + " INTEGER NOT NULL DEFAULT " + PinnedPositions.UNPINNED + "," +
+                Contacts.COLOR + " TEXT," +
+                Contacts.COLOR_FLAGS + " INTEGER," +
                 Contacts.HAS_PHONE_NUMBER + " INTEGER NOT NULL DEFAULT 0," +
                 Contacts.LOOKUP_KEY + " TEXT," +
                 ContactsColumns.LAST_STATUS_UPDATE_ID + " INTEGER REFERENCES data(_id)," +
@@ -1319,11 +1335,13 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 RawContacts.LR_LAST_TIME_CONTACTED + " INTEGER," +
 
                 RawContacts.STARRED + " INTEGER NOT NULL DEFAULT 0," +
-                RawContacts.PINNED + " INTEGER NOT NULL DEFAULT "  + PinnedPositions.UNPINNED +
-                    "," + RawContacts.DISPLAY_NAME_PRIMARY + " TEXT," +
+                RawContacts.PINNED + " INTEGER NOT NULL DEFAULT " + PinnedPositions.UNPINNED +
+                    "," + RawContacts.COLOR + " TEXT," +
+                RawContacts.COLOR_FLAGS + " INTEGER," +
+                RawContacts.DISPLAY_NAME_PRIMARY + " TEXT," +
                 RawContacts.DISPLAY_NAME_ALTERNATIVE + " TEXT," +
                 RawContacts.DISPLAY_NAME_SOURCE + " INTEGER NOT NULL DEFAULT " +
-                        DisplayNameSources.UNDEFINED + "," +
+                DisplayNameSources.UNDEFINED + "," +
                 RawContacts.PHONETIC_NAME + " TEXT," +
                 // TODO: PHONETIC_NAME_STYLE should be INTEGER. There is a
                 // mismatch between how the column is created here (TEXT) and
@@ -1936,7 +1954,11 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 + ContactsColumns.CONCRETE_STARRED
                         + " AS " + Contacts.STARRED + ","
                 + ContactsColumns.CONCRETE_PINNED
-                        + " AS " + Contacts.PINNED;
+                        + " AS " + Contacts.PINNED + ","
+                + ContactsColumns.CONCRETE_COLOR
+                        + " AS " + Contacts.COLOR + "," +
+                ContactsColumns.CONCRETE_COLOR_FLAGS
+                        + " AS " + Contacts.COLOR_FLAGS;
 
         String contactNameColumns =
                 "name_raw_contact." + RawContacts.DISPLAY_NAME_SOURCE
@@ -2007,7 +2029,9 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 + "0 AS " + RawContacts.RAW_TIMES_CONTACTED + ","
                 + "0 AS " + RawContacts.LR_TIMES_CONTACTED + ","
                 + RawContacts.STARRED + ","
-                + RawContacts.PINNED;
+                + RawContacts.PINNED + ","
+                + RawContacts.COLOR + ","
+                + RawContacts.COLOR_FLAGS;
 
         String rawContactsSelect = "SELECT "
                 + RawContactsColumns.CONCRETE_ID + " AS " + RawContacts._ID + ","
@@ -2052,6 +2076,10 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                         + " AS " + Contacts.STARRED + ", "
                 + ContactsColumns.CONCRETE_PINNED
                 + " AS " + Contacts.PINNED + ", "
+                + ContactsColumns.CONCRETE_COLOR
+                + " AS " + Contacts.COLOR + ", "
+                + ContactsColumns.CONCRETE_COLOR_FLAGS
+                + " AS " + Contacts.COLOR_FLAGS + ", "
 
                 + "0 AS " + Contacts.RAW_TIMES_CONTACTED + ", "
                 + "0 AS " + Contacts.LR_TIMES_CONTACTED;
@@ -2082,6 +2110,8 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
                 + RawContactsColumns.CONCRETE_ID + " AS " + RawContacts._ID + ", "
                 + DataColumns.CONCRETE_ID + " AS " + RawContacts.Entity.DATA_ID + ","
                 + RawContactsColumns.CONCRETE_STARRED + " AS " + RawContacts.STARRED + ","
+                + RawContactsColumns.CONCRETE_COLOR + " AS " + RawContacts.COLOR + ","
+                + RawContactsColumns.CONCRETE_COLOR_FLAGS + " AS " + RawContacts.COLOR_FLAGS + ","
                 + dbForProfile() + " AS " + RawContacts.RAW_CONTACT_IS_USER_PROFILE + ","
                 + Tables.GROUPS + "." + Groups.SOURCE_ID + " AS " + GroupMembership.GROUP_SOURCE_ID
                 + " FROM " + Tables.RAW_CONTACTS
@@ -2684,6 +2714,17 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
             oldVersion = 1800;
         }
 
+        if (isUpgradeRequired(oldVersion, newVersion, 1801)) {
+            upgradeToVersion1801(db);
+            upgradeViewsAndTriggers = true;
+            oldVersion = 1801;
+        }
+
+        if (isUpgradeRequired(oldVersion, newVersion, 1802)) {
+            upgradeToVersion1802(db);
+            upgradeViewsAndTriggers = true;
+            oldVersion = 1802;
+        }
 
         // We extracted "calls" and "voicemail_status" at this point, but we can't remove them here
         // yet, until CallLogDatabaseHelper moves the data.
@@ -3563,6 +3604,46 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
         } catch (SQLException ignore) {
             Log.v(TAG, "Version 1800: Columns already exist, skipping upgrade steps.");
         }
+    }
+
+    private void upgradeToVersion1801(SQLiteDatabase db) {
+        try {
+            db.execSQL(
+                    "ALTER TABLE " + Tables.CONTACTS + " ADD " + Contacts.COLOR
+                            + " TEXT;");
+            db.execSQL(
+                    "ALTER TABLE " + Tables.RAW_CONTACTS + " ADD " + RawContacts.COLOR
+                            + " TEXT;");
+            Log.i(TAG, "Upgrading to version 1801");
+        } catch (SQLException ignore) {
+            Log.v(TAG, "Version 1801: Columns already exist, skipping upgrade steps.");
+        }
+    }
+
+    private void upgradeToVersion1802(SQLiteDatabase db) {
+        Log.i(TAG, "Attempting upgrade to version 1802");
+        db.execSQL(
+                "ALTER TABLE " + Tables.CONTACTS + " ADD " + Contacts.COLOR_FLAGS
+                        + " INTEGER;");
+        db.execSQL(
+                "ALTER TABLE " + Tables.RAW_CONTACTS + " ADD " + RawContacts.COLOR_FLAGS
+                        + " INTEGER;");
+        // Conditionally seed default value as 3 if 'color' is present
+        db.execSQL("UPDATE " + Tables.CONTACTS + " SET " + Contacts.COLOR_FLAGS
+                + " = 3 WHERE " + Contacts.COLOR + " IS NOT NULL AND "
+                + Contacts.COLOR + " != '" + ContactsContract.COLOR_NONE + "';");
+        db.execSQL("UPDATE " + Tables.RAW_CONTACTS + " SET " + RawContacts.COLOR_FLAGS
+                + " = 3 WHERE " + RawContacts.COLOR + " IS NOT NULL AND "
+                + RawContacts.COLOR + " != '" + ContactsContract.COLOR_NONE + "';");
+        // Conditionally seed default value as 0 if 'color' is 'NONE'
+        db.execSQL("UPDATE " + Tables.CONTACTS + " SET " + Contacts.COLOR_FLAGS
+                + " = 0 WHERE " + Contacts.COLOR + " = '"
+                + ContactsContract.COLOR_NONE + "';");
+        db.execSQL("UPDATE " + Tables.RAW_CONTACTS + " SET " + RawContacts.COLOR_FLAGS
+                + " = 0 WHERE " + RawContacts.COLOR + " = '"
+                + ContactsContract.COLOR_NONE + "';");
+
+        Log.i(TAG, "Upgrade to version 1802 successful");
     }
 
     protected void migrateIccIdToSubId() {
@@ -5063,6 +5144,8 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
         return getReadableDatabase().rawQuery("SELECT "
                 + RawContactsColumns.CONCRETE_ID + ", "
                 + RawContactsColumns.CONCRETE_STARRED + ", "
+                + RawContactsColumns.CONCRETE_COLOR + ", "
+                + RawContactsColumns.CONCRETE_COLOR_FLAGS + ", "
                 + dbForProfile() + " AS " + RawContacts.RAW_CONTACT_IS_USER_PROFILE + ", "
                 + Tables.DATA + "." + Data.IS_SUPER_PRIMARY + ", "
                 + DataColumns.CONCRETE_IS_PRIMARY + ", "
@@ -5633,6 +5716,77 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
         }
     }
 
+    @VisibleForTesting
+    public static String cleanSortKey(String sortKey) {
+        if (TextUtils.isEmpty(sortKey) || sortKey.length() <= SORT_KEY_CLEAN_FAST_PATH_LENGTH) {
+            return sortKey;
+        }
+
+        int len = sortKey.length();
+        boolean needsCleaning = false;
+
+        // First pass: Check if we even need to clean the string
+        for (int i = 0, consecutiveMarkCount = 0, baseCharCount = 0; i < len; ) {
+            int codePoint = sortKey.codePointAt(i);
+            int charCount = Character.charCount(codePoint);
+
+            if (isCombiningMark(Character.getType(codePoint))) {
+                consecutiveMarkCount++;
+                if (consecutiveMarkCount > MAX_CONSECUTIVE_COMBINING_MARKS) {
+                    needsCleaning = true;
+                    break;
+                }
+            } else {
+                baseCharCount++;
+                consecutiveMarkCount = 0;
+                if (baseCharCount > MAX_SORT_KEY_BASE_CHARACTERS) {
+                    needsCleaning = true;
+                    break;
+                }
+            }
+            i += charCount;
+        }
+
+        if (!needsCleaning) {
+            return sortKey;
+        }
+
+        Log.w(TAG, "Sort key exceeds limits (512 base chars or 5 combining marks per char)."
+                + " Truncating...");
+
+        // Second pass: Clean the string by stripping excessive marks and truncating
+        int maxPossibleChars =
+                MAX_SORT_KEY_BASE_CHARACTERS * (1 + MAX_CONSECUTIVE_COMBINING_MARKS) * 2;
+        final StringBuilder cleanKey = new StringBuilder(Math.min(len, maxPossibleChars));
+
+        for (int i = 0, consecutiveMarkCount = 0, baseCharCount = 0; i < len; ) {
+            int codePoint = sortKey.codePointAt(i);
+            int charCount = Character.charCount(codePoint);
+
+            if (isCombiningMark(Character.getType(codePoint))) {
+                consecutiveMarkCount++;
+                if (consecutiveMarkCount <= MAX_CONSECUTIVE_COMBINING_MARKS) {
+                    cleanKey.appendCodePoint(codePoint);
+                }
+            } else {
+                baseCharCount++;
+                if (baseCharCount > MAX_SORT_KEY_BASE_CHARACTERS) {
+                    break; // Stop completely if we hit 512 base characters
+                }
+                consecutiveMarkCount = 0;
+                cleanKey.appendCodePoint(codePoint);
+            }
+            i += charCount;
+        }
+        return cleanKey.toString();
+    }
+
+    private static boolean isCombiningMark(int type) {
+        return type == Character.COMBINING_SPACING_MARK
+                || type == Character.ENCLOSING_MARK
+                || type == Character.NON_SPACING_MARK;
+    }
+
     /**
      * Updates a raw contact display name based on data rows, e.g. structured name,
      * organization, email etc.
@@ -5823,6 +5977,10 @@ public class ContactsDatabaseHelper extends SQLiteOpenHelper {
             sortKeyPrimary = sortNamePrimary;
             sortKeyAlternative = sortNameAlternative;
         }
+
+        // Apply targeted diacritic-stripping
+        sortKeyPrimary = cleanSortKey(sortKeyPrimary);
+        sortKeyAlternative = cleanSortKey(sortKeyAlternative);
 
         final ContactLocaleUtils localeUtils = ContactLocaleUtils.getInstance();
         int phonebookBucketPrimary = TextUtils.isEmpty(sortKeyPrimary)

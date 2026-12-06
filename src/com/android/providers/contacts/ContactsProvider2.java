@@ -25,8 +25,8 @@ import static android.provider.Flags.newAccountAttributesApiEnabled;
 import static com.android.providers.contacts.flags.Flags.cp2SyncSearchIndexFlag;
 import static com.android.providers.contacts.flags.Flags.directoryProviderQueryPermissionCheck;
 import static com.android.providers.contacts.flags.Flags.disableCp2AccountMoveFlag;
-import static com.android.providers.contacts.flags.Flags.enforceStrictSqlChecks;
 import static com.android.providers.contacts.flags.Flags.logCallMethod;
+import static com.android.providers.contacts.flags.Flags.optimizeLowRamDatabaseOps;
 import static com.android.providers.contacts.flags.Flags.restrictPiiDataUriColumns;
 import static com.android.providers.contacts.util.PhoneAccountHandleMigrationUtils.TELEPHONY_COMPONENT_NAME;
 
@@ -43,7 +43,9 @@ import android.app.AppOpsManager;
 import android.app.BroadcastOptions;
 import android.app.SearchManager;
 import android.app.compat.CompatChanges;
+import android.content.AttributionSource;
 import android.content.BroadcastReceiver;
+import android.content.ContentProvider;
 import android.content.ContentProviderOperation;
 import android.content.ContentProviderResult;
 import android.content.ContentResolver;
@@ -54,6 +56,7 @@ import android.content.IContentService;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.OperationApplicationException;
+import android.content.PermissionChecker;
 import android.content.SharedPreferences;
 import android.content.SyncAdapterType;
 import android.content.UriMatcher;
@@ -203,14 +206,13 @@ import com.android.providers.contacts.util.ContactsPermissions;
 import com.android.providers.contacts.util.DbQueryUtils;
 import com.android.providers.contacts.util.LogFields;
 import com.android.providers.contacts.util.LogUtils;
+import com.android.providers.contacts.util.ManageContactsPermissionHelper;
 import com.android.providers.contacts.util.NeededForTesting;
 import com.android.providers.contacts.util.PccAwareUidComparator;
 import com.android.providers.contacts.util.PccUtils;
 import com.android.providers.contacts.util.UserUtils;
 import com.android.vcard.VCardComposer;
 import com.android.vcard.VCardConfig;
-
-import libcore.io.IoUtils;
 
 import com.google.android.collect.Lists;
 import com.google.android.collect.Maps;
@@ -681,34 +683,43 @@ public class ContactsProvider2 extends AbstractContactsProvider
             RawContacts.VERSION,
     };
 
-    private static final ProjectionMap sContactsColumns = ProjectionMap.builder()
-            .add(Contacts.CUSTOM_RINGTONE)
-            .add(Contacts.DISPLAY_NAME)
-            .add(Contacts.DISPLAY_NAME_ALTERNATIVE)
-            .add(Contacts.DISPLAY_NAME_SOURCE)
-            .add(Contacts.IN_DEFAULT_DIRECTORY)
-            .add(Contacts.IN_VISIBLE_GROUP)
-            .add(Contacts.LR_LAST_TIME_CONTACTED, "0")
-            .add(Contacts.LOOKUP_KEY)
-            .add(Contacts.PHONETIC_NAME)
-            .add(Contacts.PHONETIC_NAME_STYLE)
-            .add(Contacts.PHOTO_ID)
-            .add(Contacts.PHOTO_FILE_ID)
-            .add(Contacts.PHOTO_URI)
-            .add(Contacts.PHOTO_THUMBNAIL_URI)
-            .add(Contacts.SEND_TO_VOICEMAIL)
-            .add(Contacts.SORT_KEY_ALTERNATIVE)
-            .add(Contacts.SORT_KEY_PRIMARY)
-            .add(ContactsColumns.PHONEBOOK_LABEL_PRIMARY)
-            .add(ContactsColumns.PHONEBOOK_BUCKET_PRIMARY)
-            .add(ContactsColumns.PHONEBOOK_LABEL_ALTERNATIVE)
-            .add(ContactsColumns.PHONEBOOK_BUCKET_ALTERNATIVE)
-            .add(Contacts.STARRED)
-            .add(Contacts.PINNED)
-            .add(Contacts.LR_TIMES_CONTACTED, "0")
-            .add(Contacts.HAS_PHONE_NUMBER)
-            .add(Contacts.CONTACT_LAST_UPDATED_TIMESTAMP)
-            .build();
+    private static final ProjectionMap sContactsColumns;
+    static {
+        ProjectionMap.Builder builder = ProjectionMap.builder()
+                .add(Contacts.CUSTOM_RINGTONE)
+                .add(Contacts.DISPLAY_NAME)
+                .add(Contacts.DISPLAY_NAME_ALTERNATIVE)
+                .add(Contacts.DISPLAY_NAME_SOURCE)
+                .add(Contacts.IN_DEFAULT_DIRECTORY)
+                .add(Contacts.IN_VISIBLE_GROUP)
+                .add(Contacts.LR_LAST_TIME_CONTACTED, "0")
+                .add(Contacts.LOOKUP_KEY)
+                .add(Contacts.PHONETIC_NAME)
+                .add(Contacts.PHONETIC_NAME_STYLE)
+                .add(Contacts.PHOTO_ID)
+                .add(Contacts.PHOTO_FILE_ID)
+                .add(Contacts.PHOTO_URI)
+                .add(Contacts.PHOTO_THUMBNAIL_URI)
+                .add(Contacts.SEND_TO_VOICEMAIL)
+                .add(Contacts.SORT_KEY_ALTERNATIVE)
+                .add(Contacts.SORT_KEY_PRIMARY)
+                .add(ContactsColumns.PHONEBOOK_LABEL_PRIMARY)
+                .add(ContactsColumns.PHONEBOOK_BUCKET_PRIMARY)
+                .add(ContactsColumns.PHONEBOOK_LABEL_ALTERNATIVE)
+                .add(ContactsColumns.PHONEBOOK_BUCKET_ALTERNATIVE)
+                .add(Contacts.STARRED)
+                .add(Contacts.PINNED)
+                .add(Contacts.LR_TIMES_CONTACTED, "0")
+                .add(Contacts.HAS_PHONE_NUMBER)
+                .add(Contacts.CONTACT_LAST_UPDATED_TIMESTAMP);
+        if (android.app.Flags.messagingLights()) {
+            builder.add(Contacts.COLOR_FLAGS);
+        }
+        if (android.app.Flags.enableIncomingCallLightColors()) {
+            builder.add(Contacts.COLOR);
+        }
+        sContactsColumns = builder.build();
+    }
 
     private static final ProjectionMap sContactsPresenceColumns = ProjectionMap.builder()
             .add(Contacts.CONTACT_PRESENCE,
@@ -741,6 +752,19 @@ public class ContactsProvider2 extends AbstractContactsProvider
             .add(RawContacts.BACKUP_ID)
             .add(RawContacts.VERSION)
             .build();
+
+    private static final Set<String> sAllowedColors = Set.of(
+            ContactsContract.COLOR_NONE,
+            ContactsContract.COLOR_WHITE,
+            ContactsContract.COLOR_RED,
+            ContactsContract.COLOR_BLUE,
+            ContactsContract.COLOR_GREEN,
+            ContactsContract.COLOR_CYAN,
+            ContactsContract.COLOR_PINK,
+            ContactsContract.COLOR_PURPLE,
+            ContactsContract.COLOR_YELLOW,
+            ContactsContract.COLOR_TEAL
+    );
 
     private static final ProjectionMap sRawContactColumnsRestricted = ProjectionMap.builder()
             .add(RawContacts.DATA_SET)
@@ -881,46 +905,64 @@ public class ContactsProvider2 extends AbstractContactsProvider
             .build();
 
     /** Contains just the raw contacts columns */
-    private static final ProjectionMap sRawContactsProjectionMap = ProjectionMap.builder()
-            .add(RawContacts._ID)
-            .add(RawContacts.CONTACT_ID)
-            .add(RawContacts.DELETED)
-            .add(RawContacts.DISPLAY_NAME_PRIMARY)
-            .add(RawContacts.DISPLAY_NAME_ALTERNATIVE)
-            .add(RawContacts.DISPLAY_NAME_SOURCE)
-            .add(RawContacts.PHONETIC_NAME)
-            .add(RawContacts.PHONETIC_NAME_STYLE)
-            .add(RawContacts.SORT_KEY_PRIMARY)
-            .add(RawContacts.SORT_KEY_ALTERNATIVE)
-            .add(RawContactsColumns.PHONEBOOK_LABEL_PRIMARY)
-            .add(RawContactsColumns.PHONEBOOK_BUCKET_PRIMARY)
-            .add(RawContactsColumns.PHONEBOOK_LABEL_ALTERNATIVE)
-            .add(RawContactsColumns.PHONEBOOK_BUCKET_ALTERNATIVE)
-            .add(RawContacts.LR_TIMES_CONTACTED)
-            .add(RawContacts.LR_LAST_TIME_CONTACTED)
-            .add(RawContacts.CUSTOM_RINGTONE)
-            .add(RawContacts.SEND_TO_VOICEMAIL)
-            .add(RawContacts.STARRED)
-            .add(RawContacts.PINNED)
-            .add(RawContacts.AGGREGATION_MODE)
-            .add(RawContacts.RAW_CONTACT_IS_USER_PROFILE)
-            .add(RawContacts.METADATA_DIRTY)
-            .addAll(sRawContactColumns)
-            .addAll(sRawContactSyncColumns)
-            .build();
+    private static final ProjectionMap sRawContactsProjectionMap;
+    static {
+        ProjectionMap.Builder builder = ProjectionMap.builder()
+                .add(RawContacts._ID)
+                .add(RawContacts.CONTACT_ID)
+                .add(RawContacts.DELETED)
+                .add(RawContacts.DISPLAY_NAME_PRIMARY)
+                .add(RawContacts.DISPLAY_NAME_ALTERNATIVE)
+                .add(RawContacts.DISPLAY_NAME_SOURCE)
+                .add(RawContacts.PHONETIC_NAME)
+                .add(RawContacts.PHONETIC_NAME_STYLE)
+                .add(RawContacts.SORT_KEY_PRIMARY)
+                .add(RawContacts.SORT_KEY_ALTERNATIVE)
+                .add(RawContactsColumns.PHONEBOOK_LABEL_PRIMARY)
+                .add(RawContactsColumns.PHONEBOOK_BUCKET_PRIMARY)
+                .add(RawContactsColumns.PHONEBOOK_LABEL_ALTERNATIVE)
+                .add(RawContactsColumns.PHONEBOOK_BUCKET_ALTERNATIVE)
+                .add(RawContacts.LR_TIMES_CONTACTED)
+                .add(RawContacts.LR_LAST_TIME_CONTACTED)
+                .add(RawContacts.CUSTOM_RINGTONE)
+                .add(RawContacts.SEND_TO_VOICEMAIL)
+                .add(RawContacts.STARRED)
+                .add(RawContacts.PINNED)
+                .add(RawContacts.AGGREGATION_MODE)
+                .add(RawContacts.RAW_CONTACT_IS_USER_PROFILE)
+                .add(RawContacts.METADATA_DIRTY)
+                .addAll(sRawContactColumns)
+                .addAll(sRawContactSyncColumns);
+        if (android.app.Flags.messagingLights()) {
+            builder.add(RawContacts.COLOR_FLAGS);
+        }
+        if (android.app.Flags.enableIncomingCallLightColors()) {
+            builder.add(RawContacts.COLOR);
+        }
+        sRawContactsProjectionMap = builder.build();
+    }
 
     /** Contains the columns from the raw entity view*/
-    private static final ProjectionMap sRawEntityProjectionMap = ProjectionMap.builder()
-            .add(RawContacts._ID)
-            .add(RawContacts.CONTACT_ID)
-            .add(RawContacts.Entity.DATA_ID)
-            .add(RawContacts.DELETED)
-            .add(RawContacts.STARRED)
-            .add(RawContacts.RAW_CONTACT_IS_USER_PROFILE)
-            .addAll(sRawContactColumns)
-            .addAll(sRawContactSyncColumns)
-            .addAll(sDataColumns)
-            .build();
+    private static final ProjectionMap sRawEntityProjectionMap;
+    static {
+        ProjectionMap.Builder builder = ProjectionMap.builder()
+                .add(RawContacts._ID)
+                .add(RawContacts.CONTACT_ID)
+                .add(RawContacts.Entity.DATA_ID)
+                .add(RawContacts.DELETED)
+                .add(RawContacts.STARRED)
+                .add(RawContacts.RAW_CONTACT_IS_USER_PROFILE)
+                .addAll(sRawContactColumns)
+                .addAll(sRawContactSyncColumns)
+                .addAll(sDataColumns);
+        if (android.app.Flags.messagingLights()) {
+            builder.add(RawContacts.COLOR_FLAGS);
+        }
+        if (android.app.Flags.enableIncomingCallLightColors()) {
+            builder.add(RawContacts.COLOR);
+        }
+        sRawEntityProjectionMap = builder.build();
+    }
 
     /** Contains the columns from the contact entity view*/
     private static final ProjectionMap sEntityProjectionMap = ProjectionMap.builder()
@@ -1013,56 +1055,64 @@ public class ContactsProvider2 extends AbstractContactsProvider
             .build();
 
     /** Contains the data and contacts columns, for joined tables */
-    private static final ProjectionMap sPhoneLookupProjectionMap =
-            ProjectionMap.builder()
-                    .add(PhoneLookup._ID, "contacts_view." + Contacts._ID)
-                    .add(PhoneLookup.CONTACT_ID, "contacts_view." + Contacts._ID)
-                    .add(PhoneLookup.DATA_ID, PhoneLookup.DATA_ID)
-                    .add(PhoneLookup.LOOKUP_KEY, "contacts_view." + Contacts.LOOKUP_KEY)
-                    .add(
-                            PhoneLookup.DISPLAY_NAME_SOURCE,
-                            "contacts_view." + Contacts.DISPLAY_NAME_SOURCE)
-                    .add(PhoneLookup.DISPLAY_NAME, "contacts_view." + Contacts.DISPLAY_NAME)
-                    .add(
-                            PhoneLookup.DISPLAY_NAME_ALTERNATIVE,
-                            "contacts_view." + Contacts.DISPLAY_NAME_ALTERNATIVE)
-                    .add(PhoneLookup.PHONETIC_NAME, "contacts_view." + Contacts.PHONETIC_NAME)
-                    .add(
-                            PhoneLookup.PHONETIC_NAME_STYLE,
-                            "contacts_view." + Contacts.PHONETIC_NAME_STYLE)
-                    .add(PhoneLookup.SORT_KEY_PRIMARY, "contacts_view." + Contacts.SORT_KEY_PRIMARY)
-                    .add(
-                            PhoneLookup.SORT_KEY_ALTERNATIVE,
-                            "contacts_view." + Contacts.SORT_KEY_ALTERNATIVE)
-                    .add(
-                            PhoneLookup.LR_LAST_TIME_CONTACTED,
-                            "contacts_view." + Contacts.LR_LAST_TIME_CONTACTED)
-                    .add(
-                            PhoneLookup.LR_TIMES_CONTACTED,
-                            "contacts_view." + Contacts.LR_TIMES_CONTACTED)
-                    .add(PhoneLookup.STARRED, "contacts_view." + Contacts.STARRED)
-                    .add(
-                            PhoneLookup.IN_DEFAULT_DIRECTORY,
-                            "contacts_view." + Contacts.IN_DEFAULT_DIRECTORY)
-                    .add(PhoneLookup.IN_VISIBLE_GROUP, "contacts_view." + Contacts.IN_VISIBLE_GROUP)
-                    .add(PhoneLookup.PHOTO_ID, "contacts_view." + Contacts.PHOTO_ID)
-                    .add(PhoneLookup.PHOTO_FILE_ID, "contacts_view." + Contacts.PHOTO_FILE_ID)
-                    .add(PhoneLookup.PHOTO_URI, "contacts_view." + Contacts.PHOTO_URI)
-                    .add(
-                            PhoneLookup.PHOTO_THUMBNAIL_URI,
-                            "contacts_view." + Contacts.PHOTO_THUMBNAIL_URI)
-                    .add(PhoneLookup.CUSTOM_RINGTONE, "contacts_view." + Contacts.CUSTOM_RINGTONE)
-                    .add(PhoneLookup.HAS_PHONE_NUMBER, "contacts_view." + Contacts.HAS_PHONE_NUMBER)
-                    .add(
-                            PhoneLookup.SEND_TO_VOICEMAIL,
-                            "contacts_view." + Contacts.SEND_TO_VOICEMAIL)
-                    .add(PhoneLookup.NUMBER, Phone.NUMBER)
-                    .add(PhoneLookup.TYPE, Phone.TYPE)
-                    .add(PhoneLookup.LABEL, Phone.LABEL)
-                    .add(PhoneLookup.NORMALIZED_NUMBER, Phone.NORMALIZED_NUMBER)
-                    .add(Data.PREFERRED_PHONE_ACCOUNT_COMPONENT_NAME)
-                    .add(Data.PREFERRED_PHONE_ACCOUNT_ID)
-                    .build();
+    private static final ProjectionMap sPhoneLookupProjectionMap;
+    static {
+        ProjectionMap.Builder builder = ProjectionMap.builder()
+                .add(PhoneLookup._ID, "contacts_view." + Contacts._ID)
+                .add(PhoneLookup.CONTACT_ID, "contacts_view." + Contacts._ID)
+                .add(PhoneLookup.DATA_ID, PhoneLookup.DATA_ID)
+                .add(PhoneLookup.LOOKUP_KEY, "contacts_view." + Contacts.LOOKUP_KEY)
+                .add(
+                        PhoneLookup.DISPLAY_NAME_SOURCE,
+                        "contacts_view." + Contacts.DISPLAY_NAME_SOURCE)
+                .add(PhoneLookup.DISPLAY_NAME, "contacts_view." + Contacts.DISPLAY_NAME)
+                .add(
+                        PhoneLookup.DISPLAY_NAME_ALTERNATIVE,
+                        "contacts_view." + Contacts.DISPLAY_NAME_ALTERNATIVE)
+                .add(PhoneLookup.PHONETIC_NAME, "contacts_view." + Contacts.PHONETIC_NAME)
+                .add(
+                        PhoneLookup.PHONETIC_NAME_STYLE,
+                        "contacts_view." + Contacts.PHONETIC_NAME_STYLE)
+                .add(PhoneLookup.SORT_KEY_PRIMARY, "contacts_view." + Contacts.SORT_KEY_PRIMARY)
+                .add(
+                        PhoneLookup.SORT_KEY_ALTERNATIVE,
+                        "contacts_view." + Contacts.SORT_KEY_ALTERNATIVE)
+                .add(
+                        PhoneLookup.LR_LAST_TIME_CONTACTED,
+                        "contacts_view." + Contacts.LR_LAST_TIME_CONTACTED)
+                .add(
+                        PhoneLookup.LR_TIMES_CONTACTED,
+                        "contacts_view." + Contacts.LR_TIMES_CONTACTED)
+                .add(PhoneLookup.STARRED, "contacts_view." + Contacts.STARRED)
+                .add(
+                        PhoneLookup.IN_DEFAULT_DIRECTORY,
+                        "contacts_view." + Contacts.IN_DEFAULT_DIRECTORY)
+                .add(PhoneLookup.IN_VISIBLE_GROUP, "contacts_view." + Contacts.IN_VISIBLE_GROUP)
+                .add(PhoneLookup.PHOTO_ID, "contacts_view." + Contacts.PHOTO_ID)
+                .add(PhoneLookup.PHOTO_FILE_ID, "contacts_view." + Contacts.PHOTO_FILE_ID)
+                .add(PhoneLookup.PHOTO_URI, "contacts_view." + Contacts.PHOTO_URI)
+                .add(
+                        PhoneLookup.PHOTO_THUMBNAIL_URI,
+                        "contacts_view." + Contacts.PHOTO_THUMBNAIL_URI)
+                .add(PhoneLookup.CUSTOM_RINGTONE, "contacts_view." + Contacts.CUSTOM_RINGTONE)
+                .add(PhoneLookup.HAS_PHONE_NUMBER, "contacts_view." + Contacts.HAS_PHONE_NUMBER)
+                .add(
+                        PhoneLookup.SEND_TO_VOICEMAIL,
+                        "contacts_view." + Contacts.SEND_TO_VOICEMAIL)
+                .add(PhoneLookup.NUMBER, Phone.NUMBER)
+                .add(PhoneLookup.TYPE, Phone.TYPE)
+                .add(PhoneLookup.LABEL, Phone.LABEL)
+                .add(PhoneLookup.NORMALIZED_NUMBER, Phone.NORMALIZED_NUMBER)
+                .add(Data.PREFERRED_PHONE_ACCOUNT_COMPONENT_NAME)
+                .add(Data.PREFERRED_PHONE_ACCOUNT_ID);
+        if (android.app.Flags.messagingLights()) {
+            builder.add(PhoneLookup.COLOR_FLAGS, "contacts_view." + Contacts.COLOR_FLAGS);
+        }
+        if (android.app.Flags.enableIncomingCallLightColors()) {
+            builder.add(PhoneLookup.COLOR, "contacts_view." + Contacts.COLOR);
+        }
+        sPhoneLookupProjectionMap = builder.build();
+    }
 
     /** Contains the just the {@link Groups} columns */
     private static final ProjectionMap sGroupsProjectionMap = ProjectionMap.builder()
@@ -1661,8 +1711,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
         public void onReceive(Context context, Intent intent) {
             if (TelecomManager.ACTION_PHONE_ACCOUNT_REGISTERED.equals(intent.getAction())) {
                 PhoneAccountHandle phoneAccountHandle =
-                        (PhoneAccountHandle) intent.getParcelableExtra(
-                                TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE);
+                        intent.getParcelableExtra(
+                                TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE,
+                                PhoneAccountHandle.class);
                 Log.i(TAG, "onReceive ACTION_PHONE_ACCOUNT_REGISTERED pending? "
                         + mContactsHelper.getPhoneAccountHandleMigrationUtils()
                                 .isPhoneAccountMigrationPending());
@@ -1678,6 +1729,102 @@ public class ContactsProvider2 extends AbstractContactsProvider
             }
         }
     };
+
+    @Override
+    public int checkUriPermission(@NonNull Uri uri, int uid, @Intent.AccessUriMode int modeFlags) {
+        if (!isReadWritePermissionEnforcedInCode()) {
+            return super.checkUriPermission(uri, uid, modeFlags);
+        }
+
+        final boolean readRequired = (modeFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0;
+        if (readRequired) {
+            boolean hasRead =
+                    ManageContactsPermissionHelper.hasPermissionWithManageContactsFallback(
+                            getContext(), READ_PERMISSION, -1, uid);
+            if (!hasRead) {
+                Log.w(TAG, "checkUriPermission: DENIED (missing READ_CONTACTS) for uid=" + uid
+                        + " on uri=" + uri);
+                return PackageManager.PERMISSION_DENIED;
+            }
+        }
+
+        final boolean writeRequired = (modeFlags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0;
+        if (writeRequired) {
+            boolean hasWrite =
+                    ManageContactsPermissionHelper.hasPermissionWithManageContactsFallback(
+                            getContext(), WRITE_PERMISSION, -1, uid);
+            if (!hasWrite) {
+                Log.w(TAG, "checkUriPermission: DENIED (missing WRITE_CONTACTS) for uid=" + uid
+                        + " on uri=" + uri);
+                return PackageManager.PERMISSION_DENIED;
+            }
+        }
+
+        return PackageManager.PERMISSION_GRANTED;
+    }
+
+    @Override
+    protected int enforceReadPermissionInner(Uri uri, @NonNull AttributionSource attributionSource)
+            throws SecurityException {
+        int result = PermissionChecker.PERMISSION_HARD_DENIED;
+        SecurityException securityException = null;
+        try {
+            result = super.enforceReadPermissionInner(uri, attributionSource);
+        } catch (SecurityException e) {
+            securityException = e;
+        }
+
+        if (result != PermissionChecker.PERMISSION_GRANTED) {
+            if (checkManageContactsFallback(attributionSource)) {
+                return PermissionChecker.PERMISSION_GRANTED;
+            }
+        }
+        if (securityException != null) {
+            throw securityException;
+        }
+        return result;
+    }
+
+    @Override
+    protected int enforceWritePermissionInner(Uri uri, @NonNull AttributionSource attributionSource)
+            throws SecurityException {
+        int result = PermissionChecker.PERMISSION_HARD_DENIED;
+        SecurityException securityException = null;
+        try {
+            result = super.enforceWritePermissionInner(uri, attributionSource);
+        } catch (SecurityException e) {
+            securityException = e;
+        }
+
+        if (result != PermissionChecker.PERMISSION_GRANTED) {
+            if (checkManageContactsFallback(attributionSource)) {
+                return PermissionChecker.PERMISSION_GRANTED;
+            }
+        }
+        if (securityException != null) {
+            throw securityException;
+        }
+        return result;
+    }
+
+    @RequiresPermission(android.Manifest.permission.MANAGE_CONTACTS)
+    private boolean checkManageContactsFallback(@NonNull AttributionSource attributionSource) {
+        if (!android.security.Flags.fixWmDeadlockInContentUriPermissionApis()
+                || !android.permission.flags.Flags.manageContactsPermissionEnabled()) {
+            return false;
+        }
+        if (!isCallerFromSameUser() && !doesCallerHoldInteractAcrossUserPermission()) {
+            return false;
+        }
+        return PermissionChecker.checkPermissionForDataDeliveryFromDataSource(
+                        getContext(),
+                        android.Manifest.permission.MANAGE_CONTACTS,
+                        -1,
+                        new AttributionSource(
+                                getContext().getAttributionSource(), attributionSource),
+                        /* message */ null)
+                == PermissionChecker.PERMISSION_GRANTED;
+    }
 
     @Override
     public boolean onCreate() {
@@ -1697,6 +1844,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
             Log.d(Constants.PERFORMANCE_TAG, "ContactsProvider2.onCreate start");
         }
         super.onCreate();
+        if (isReadWritePermissionEnforcedInCode()) {
+            setReadPermission(READ_PERMISSION);
+            setWritePermission(WRITE_PERMISSION);
+        }
         setAppOps(AppOpsManager.OP_READ_CONTACTS, AppOpsManager.OP_WRITE_CONTACTS);
         try {
             return initialize();
@@ -1757,12 +1908,17 @@ public class ContactsProvider2 extends AbstractContactsProvider
         mReadAccessLatch = new CountDownLatch(1);
         mWriteAccessLatch = new CountDownLatch(1);
 
-        mTaskScheduler = new ContactsTaskScheduler(getClass().getSimpleName()) {
-            @Override
-            public void onPerformTask(int taskId, Object arg) {
-                performBackgroundTask(taskId, arg);
-            }
-        };
+        mTaskScheduler =
+                new ContactsTaskScheduler(getClass().getSimpleName()) {
+                    @Override
+                    public void onPerformTask(int taskId, Object arg) {
+                        if (optimizeLowRamDatabaseOps()) {
+                            performWithRetry(taskId, arg, () -> performBackgroundTask(taskId, arg));
+                        } else {
+                            performBackgroundTask(taskId, arg);
+                        }
+                    }
+                };
 
         // Set up the sub-provider for handling profiles.
         mProfileProvider = newProfileProvider();
@@ -2164,6 +2320,7 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
     protected void updateDirectoriesInBackground(boolean rescan) {
         mContactDirectoryManager.scanAllPackages(rescan);
+        resetDirectoryCache();
     }
 
     private void updateProviderStatus() {
@@ -2274,29 +2431,59 @@ public class ContactsProvider2 extends AbstractContactsProvider
         }
     }
 
+    /**
+     * Cleans up dangling contacts whose _id doesn't have a non-deleted raw_contact_id linked.
+     *
+     * <p>When optimizeLowRamDatabaseOps() is enabled, uses a correlated NOT EXISTS clause instead
+     * of NOT IN. This allows SQLite to perform an index anti-join without materializing the entire
+     * subquery in memory, preventing lock contention and out-of-memory spikes on low-RAM devices.
+     */
     @VisibleForTesting
     protected void cleanupDanglingContacts() {
-      // Dangling contacts are the contacts whose _id doesn't have a raw_contact_id linked with.
-      String danglingContactsSelection =
-          Contacts._ID
-              + " NOT IN (SELECT "
-              + RawContacts.CONTACT_ID
-              + " FROM "
-              + Tables.RAW_CONTACTS
-              + " WHERE "
-              + RawContacts.DELETED
-              + " = 0)";
-      int danglingContactsCount =
-          mDbHelper
-              .get()
-              .getWritableDatabase()
-              .delete(Tables.CONTACTS, danglingContactsSelection, /* selectionArgs= */ null);
-      LogFields.Builder logBuilder =
-          LogFields.Builder.aLogFields()
-              .setTaskType(LogUtils.TaskType.DANGLING_CONTACTS_CLEANUP_TASK)
-              .setResultCount(danglingContactsCount);
-      LogUtils.log(logBuilder.build());
-      Log.v(TAG, danglingContactsCount + " Dangling Contacts have been cleaned up.");
+        // Dangling contacts are the contacts whose _id doesn't have a raw_contact_id linked with.
+        final String danglingContactsSelection;
+        if (optimizeLowRamDatabaseOps()) {
+            danglingContactsSelection =
+                    "NOT EXISTS (SELECT 1 FROM "
+                            + Tables.RAW_CONTACTS
+                            + " WHERE "
+                            + Tables.RAW_CONTACTS
+                            + "."
+                            + RawContacts.CONTACT_ID
+                            + " = "
+                            + Tables.CONTACTS
+                            + "."
+                            + Contacts._ID
+                            + " AND "
+                            + Tables.RAW_CONTACTS
+                            + "."
+                            + RawContacts.DELETED
+                            + " = 0)";
+        } else {
+            danglingContactsSelection =
+                    Contacts._ID
+                            + " NOT IN (SELECT "
+                            + RawContacts.CONTACT_ID
+                            + " FROM "
+                            + Tables.RAW_CONTACTS
+                            + " WHERE "
+                            + RawContacts.DELETED
+                            + " = 0)";
+        }
+        int danglingContactsCount =
+                mDbHelper
+                        .get()
+                        .getWritableDatabase()
+                        .delete(
+                                Tables.CONTACTS,
+                                danglingContactsSelection,
+                                /* selectionArgs= */ null);
+        LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setTaskType(LogUtils.TaskType.DANGLING_CONTACTS_CLEANUP_TASK)
+                        .setResultCount(danglingContactsCount);
+        LogUtils.log(logBuilder.build());
+        Log.v(TAG, danglingContactsCount + " Dangling Contacts have been cleaned up.");
     }
 
     @Override
@@ -2514,7 +2701,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
         // after clearing identity), we don't want to grant access to the raw error message
         // if it might contain sensitive info triggered by user-provided SQL.
         if (e instanceof SQLiteException
-                && getContext().checkCallingPermission(permission) != PERMISSION_GRANTED) {
+                && !ManageContactsPermissionHelper.hasCallingPermissionWithManageContactsFallback(
+                        getContext(), permission)) {
             final String message = e.getMessage();
             if (message != null && message.toLowerCase(Locale.ROOT).contains("json")) {
                 SQLiteException strippedEx = new SQLiteException("Stripped exception message");
@@ -2526,13 +2714,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
     @Override
     public Uri insert(Uri uri, ContentValues values) {
-        LogFields.Builder logBuilder = LogFields.Builder.aLogFields()
-                .setApiType(LogUtils.ApiType.INSERT)
-                .setUriType(sUriMatcher.match(uri))
-                .setCallerIsSyncAdapter(readBooleanQueryParameter(
-                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
-                .setStartNanos(SystemClock.elapsedRealtimeNanos())
-                .setUid(Binder.getCallingUid());
+        LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setApiType(LogUtils.ApiType.INSERT)
+                        .setUriType(sUriMatcher.match(uri))
+                        .setCallerIsSyncAdapter(
+                                readBooleanQueryParameter(
+                                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
+                        .setStartNanos(SystemClock.elapsedRealtimeNanos())
+                        .setUid(Binder.getCallingUid());
         mLogFieldsBuilderHolder.set(logBuilder);
 
         Uri resultUri = null;
@@ -2574,13 +2764,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
     @Override
     public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
-        LogFields.Builder logBuilder = LogFields.Builder.aLogFields()
-                .setApiType(LogUtils.ApiType.UPDATE)
-                .setUriType(sUriMatcher.match(uri))
-                .setCallerIsSyncAdapter(readBooleanQueryParameter(
-                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
-                .setStartNanos(SystemClock.elapsedRealtimeNanos())
-                .setUid(Binder.getCallingUid());
+        LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setApiType(LogUtils.ApiType.UPDATE)
+                        .setUriType(sUriMatcher.match(uri))
+                        .setCallerIsSyncAdapter(
+                                readBooleanQueryParameter(
+                                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
+                        .setStartNanos(SystemClock.elapsedRealtimeNanos())
+                        .setUid(Binder.getCallingUid());
         int updates = 0;
 
         try {
@@ -2614,13 +2806,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
     @Override
     public int delete(Uri uri, String selection, String[] selectionArgs) {
-        LogFields.Builder logBuilder = LogFields.Builder.aLogFields()
-                .setApiType(LogUtils.ApiType.DELETE)
-                .setUriType(sUriMatcher.match(uri))
-                .setCallerIsSyncAdapter(readBooleanQueryParameter(
-                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
-                .setStartNanos(SystemClock.elapsedRealtimeNanos())
-                .setUid(Binder.getCallingUid());
+        LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setApiType(LogUtils.ApiType.DELETE)
+                        .setUriType(sUriMatcher.match(uri))
+                        .setCallerIsSyncAdapter(
+                                readBooleanQueryParameter(
+                                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
+                        .setStartNanos(SystemClock.elapsedRealtimeNanos())
+                        .setUid(Binder.getCallingUid());
         int deletes = 0;
 
         try {
@@ -2675,9 +2869,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
         boolean enableCallMethodLogging = logCallMethod();
 
         if (Authorization.AUTHORIZATION_METHOD.equals(method)) {
-            Uri uri = extras.getParcelable(Authorization.KEY_URI_TO_AUTHORIZE);
+            Uri uri = extras.getParcelable(Authorization.KEY_URI_TO_AUTHORIZE, Uri.class);
 
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
 
             // If there hasn't been a security violation yet, we're clear to pre-authorize the URI.
             Uri authUri = preAuthorizeUri(uri);
@@ -2685,7 +2880,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
             response.putParcelable(Authorization.KEY_AUTHORIZED_URI, authUri);
             return response;
         } else if (PinnedPositions.UNDEMOTE_METHOD.equals(method)) {
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), WRITE_PERMISSION);
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), WRITE_PERMISSION);
             final long id;
             try {
                 id = Long.valueOf(arg);
@@ -2695,6 +2891,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             undemoteContact(mDbHelper.get().getWritableDatabase(), id);
             return null;
         } else if (SimContacts.ADD_SIM_ACCOUNT_METHOD.equals(method)) {
+            if (isReadWritePermissionEnforcedInCode()) {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfReadOrWritePermissionWithManageContactsFallback(
+                                getContext());
+            }
             ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
                     MANAGE_SIM_ACCOUNTS_PERMISSION);
 
@@ -2725,6 +2926,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             notifySimAccountsChanged();
             return response;
         } else if (SimContacts.REMOVE_SIM_ACCOUNT_METHOD.equals(method)) {
+            if (isReadWritePermissionEnforcedInCode()) {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfReadOrWritePermissionWithManageContactsFallback(
+                                getContext());
+            }
             ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
                     MANAGE_SIM_ACCOUNTS_PERMISSION);
 
@@ -2745,7 +2951,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
             notifySimAccountsChanged();
             return response;
         } else if (SimContacts.QUERY_SIM_ACCOUNTS_METHOD.equals(method)) {
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
             final Bundle response = new Bundle();
 
             final List<SimAccount> simAccounts = mDbHelper.get().getAllSimAccounts();
@@ -2753,7 +2960,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
             return response;
         } else if (Settings.QUERY_DEFAULT_ACCOUNT_METHOD.equals(method)) {
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
             final Bundle response = new Bundle();
 
             final Account[] defaultAccount = mDbHelper.get().getDefaultAccountIfAny();
@@ -2790,6 +2998,13 @@ public class ContactsProvider2 extends AbstractContactsProvider
                             .setMethodCalled(LogUtils.MethodCall.GET_ELIGIBLE_CLOUD_ACCOUNTS)
                             : null;
             try {
+                if (isReadWritePermissionEnforcedInCode()) {
+                    ManageContactsPermissionHelper
+                            .enforceCallingOrSelfReadOrWritePermissionWithManageContactsFallback(
+                                    getContext());
+                }
+                ContactsPermissions.enforceCallingOrSelfPermission(
+                        getContext(), SET_DEFAULT_ACCOUNT_PERMISSION);
                 return queryEligibleDefaultAccounts();
             } catch (Exception e) {
                 if (enableCallMethodLogging) {
@@ -2802,9 +3017,21 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 }
             }
         } else if (Settings.SET_DEFAULT_ACCOUNT_METHOD.equals(method)) {
+            if (isReadWritePermissionEnforcedInCode()) {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfReadOrWritePermissionWithManageContactsFallback(
+                                getContext());
+            }
+            ContactsPermissions.enforceCallingOrSelfPermission(
+                    getContext(), SET_DEFAULT_ACCOUNT_PERMISSION);
             return setDefaultAccountSetting(extras);
         } else if (DefaultAccount.SET_DEFAULT_ACCOUNT_FOR_NEW_CONTACTS_METHOD.equals(
                 method)) {
+            if (isReadWritePermissionEnforcedInCode()) {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfReadOrWritePermissionWithManageContactsFallback(
+                                getContext());
+            }
             final LogFields.Builder logBuilder =
                     enableCallMethodLogging ? getCallMethodLogBuilder()
                             .setMethodCalled(
@@ -2830,13 +3057,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
                                     LogUtils.MethodCall.MOVE_LOCAL_CONTACTS_TO_DEFAULT_ACCOUNT)
                             : null;
             try {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfPermissionWithManageContactsFallback(
+                                getContext(), WRITE_PERMISSION);
                 if (disableCp2AccountMoveFlag()) {
                     throw new UnsupportedOperationException(
                             "Move local contacts to cloud default account is not supported");
                 }
-                ContactsPermissions.enforceCallingOrSelfPermission(getContext(), WRITE_PERMISSION);
-                ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
-                        SET_DEFAULT_ACCOUNT_PERMISSION);
+                ContactsPermissions.enforceCallingOrSelfPermission(
+                        getContext(), SET_DEFAULT_ACCOUNT_PERMISSION);
                 final Bundle response = new Bundle();
                 mContactMover.moveLocalToCloudDefaultAccount();
                 return response;
@@ -2852,13 +3081,14 @@ public class ContactsProvider2 extends AbstractContactsProvider
             }
         } else if (RawContacts.DefaultAccount.GET_NUMBER_OF_MOVABLE_LOCAL_CONTACTS_METHOD
                 .equals(method)) {
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
             if (disableCp2AccountMoveFlag()) {
                 Log.w(TAG, "Cp2AccountMoveFlag disabled");
                 return new Bundle();
             }
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
-                    SET_DEFAULT_ACCOUNT_PERMISSION);
+            ContactsPermissions.enforceCallingOrSelfPermission(
+                    getContext(), SET_DEFAULT_ACCOUNT_PERMISSION);
             final Bundle response = new Bundle();
             int count = mContactMover.getNumberLocalContacts();
             response.putInt(RawContacts.DefaultAccount.KEY_NUMBER_OF_MOVABLE_LOCAL_CONTACTS,
@@ -2872,13 +3102,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
                                     LogUtils.MethodCall.MOVE_SIM_CONTACTS_TO_DEFAULT_ACCOUNT)
                             : null;
             try {
+                ManageContactsPermissionHelper
+                        .enforceCallingOrSelfPermissionWithManageContactsFallback(
+                                getContext(), WRITE_PERMISSION);
                 if (disableCp2AccountMoveFlag()) {
                     throw new UnsupportedOperationException(
                             "Move SIM contacts to cloud default account is not supported");
                 }
-                ContactsPermissions.enforceCallingOrSelfPermission(getContext(), WRITE_PERMISSION);
-                ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
-                        SET_DEFAULT_ACCOUNT_PERMISSION);
+                ContactsPermissions.enforceCallingOrSelfPermission(
+                        getContext(), SET_DEFAULT_ACCOUNT_PERMISSION);
                 final Bundle response = new Bundle();
                 mContactMover.moveSimToCloudDefaultAccount();
                 return response;
@@ -2894,10 +3126,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             }
         } else if (RawContacts.DefaultAccount.GET_NUMBER_OF_MOVABLE_SIM_CONTACTS_METHOD
                 .equals(method)) {
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
             if (disableCp2AccountMoveFlag()) {
                 return new Bundle();
             }
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
             ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
                     SET_DEFAULT_ACCOUNT_PERMISSION);
             final Bundle response = new Bundle();
@@ -2906,11 +3139,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
                     count);
             return response;
         } else if (Settings.GET_ACCOUNT_ATTRIBUTES_METHOD.equals(method)) {
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), READ_PERMISSION);
             if (!newAccountAttributesApiEnabled()) {
                 throw new UnsupportedOperationException(
                         "Querying account attributes is not supported");
             }
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
 
             final Bundle response = new Bundle();
 
@@ -2932,12 +3166,13 @@ public class ContactsProvider2 extends AbstractContactsProvider
             }
             return response;
         } else if (Settings.SET_ACCOUNT_ATTRIBUTES_METHOD.equals(method)) {
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), WRITE_PERMISSION);
             if (!newAccountAttributesApiEnabled()) {
                 throw new UnsupportedOperationException(
                         "Modifying account attributes is not supported");
             }
             // TODO: checking whether the calling package owns the account.
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), WRITE_PERMISSION);
 
             String accountName = extras.getString(Settings.ACCOUNT_NAME);
             String accountType = extras.getString(Settings.ACCOUNT_TYPE);
@@ -2958,11 +3193,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
                     extras.getLong(Settings.KEY_ACCOUNT_ATTRIBUTES), systemAccounts);
             return new Bundle();
         } else if (Settings.RESET_ACCOUNT_ATTRIBUTES_METHOD.equals(method)) {
+            ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                    getContext(), WRITE_PERMISSION);
             if (!newAccountAttributesApiEnabled()) {
                 throw new UnsupportedOperationException(
                         "Resetting account attributes is not supported");
             }
-            ContactsPermissions.enforceCallingOrSelfPermission(getContext(), WRITE_PERMISSION);
 
             String accountName = extras.getString(Settings.ACCOUNT_NAME);
             String accountType = extras.getString(Settings.ACCOUNT_TYPE);
@@ -3010,6 +3246,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
         return false;
     }
 
+    private static boolean isReadWritePermissionEnforcedInCode() {
+        return android.security.Flags.fixWmDeadlockInContentUriPermissionApis();
+    }
+
     private static LogFields.Builder getCallMethodLogBuilder() {
         return LogFields.Builder.aLogFields()
                 .setApiType(LogUtils.ApiType.CALL)
@@ -3018,7 +3258,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
     }
 
     private @NonNull Bundle queryDefaultAccountForNewContacts() {
-        ContactsPermissions.enforceCallingOrSelfPermission(getContext(), READ_PERMISSION);
+        ManageContactsPermissionHelper.enforceCallingOrSelfPermissionWithManageContactsFallback(
+                getContext(), READ_PERMISSION);
         final Bundle response = new Bundle();
 
         DefaultAccountAndState defaultAccount = mDefaultAccountManager.pullDefaultAccount();
@@ -3046,8 +3287,6 @@ public class ContactsProvider2 extends AbstractContactsProvider
     }
 
     private Bundle queryEligibleDefaultAccounts() {
-        ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
-                SET_DEFAULT_ACCOUNT_PERMISSION);
         final Bundle response = new Bundle();
         final List<Account> eligibleCloudAccounts =
                 mDefaultAccountManager.getEligibleCloudAccounts();
@@ -3057,8 +3296,6 @@ public class ContactsProvider2 extends AbstractContactsProvider
     }
 
     private Bundle setDefaultAccountSetting(Bundle extras) {
-        ContactsPermissions.enforceCallingOrSelfPermission(getContext(),
-                SET_DEFAULT_ACCOUNT_PERMISSION);
         final String accountName = extras.getString(Settings.ACCOUNT_NAME);
         final String accountType = extras.getString(Settings.ACCOUNT_TYPE);
         final String dataSet = extras.getString(Settings.DATA_SET);
@@ -3247,7 +3484,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
     public ContentProviderResult[] applyBatch(ArrayList<ContentProviderOperation> operations)
             throws OperationApplicationException {
         waitForAccess(mWriteAccessLatch);
-        return super.applyBatch(operations);
+        try (var unused = LogUtils.withOperationContext(LogUtils.OperationContext.BATCH)) {
+            return super.applyBatch(operations);
+        }
     }
 
     @Override
@@ -3259,7 +3498,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
                     + "for the user");
             return 0;
         }
-        return super.bulkInsert(uri, values);
+        try (var unused = LogUtils.withOperationContext(LogUtils.OperationContext.BULK)) {
+            return super.bulkInsert(uri, values);
+        }
     }
 
     @Override
@@ -3629,6 +3870,22 @@ public class ContactsProvider2 extends AbstractContactsProvider
         final ContentValues values = new ContentValues(inputValues);
         values.putNull(RawContacts.CONTACT_ID);
 
+        if (!android.app.Flags.messagingLights()) {
+            values.remove(RawContacts.COLOR_FLAGS);
+        }
+
+        // Validate and insert contact color.
+        if (!android.app.Flags.enableIncomingCallLightColors()) {
+            values.remove(RawContacts.COLOR);
+        } else {
+            String color = values.getAsString(RawContacts.COLOR);
+            if (color != null) {
+                if (!sAllowedColors.contains(color)) {
+                    throw new IllegalArgumentException("Invalid color value: " + color);
+                }
+            }
+        }
+
         // Populate the relevant values before inserting the new entry into the database.
         final long accountId = replaceAccountInfoByAccountId(uri, values,
                 applyDefaultAccount);
@@ -3741,9 +3998,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
         if (TextUtils.isEmpty(mimeType)) {
             throw new IllegalArgumentException(Data.MIMETYPE + " is required");
         }
+        LogFields.Builder logBuilder = mLogFieldsBuilderHolder.get();
+        if (logBuilder != null) {
+            logBuilder.addMimeType(LogUtils.getMimeTypeEnum(mimeType));
+        }
 
-        if (android.app.privatecompute.flags.Flags.enablePccFrameworkSupport()
-                && mPccUidChecker.isPrivateComputeCoreUid(Binder.getCallingUid())) {
+        if (mPccUidChecker.isPrivateComputeCoreUid(Binder.getCallingUid())) {
             PccUtils.validateDataWriteForPcc(mimeType);
         }
 
@@ -3926,6 +4186,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
         final SQLiteDatabase db = mDbHelper.get().getWritableDatabase();
 
+        if (!callerIsSyncAdapter) {
+            selection = DatabaseUtils.concatenateWhere(selection, Data.IS_READ_ONLY + "=0");
+        }
+
         // Note that the query will return data according to the access restrictions,
         // so we don't need to worry about deleting data we don't have permission to read.
         Uri dataUri = inProfileMode()
@@ -3938,7 +4202,14 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 long rawContactId = c.getLong(DataRowHandler.DataDeleteQuery.RAW_CONTACT_ID);
                 String mimeType = c.getString(DataRowHandler.DataDeleteQuery.MIMETYPE);
                 DataRowHandler rowHandler = getDataRowHandler(mimeType);
-                count += rowHandler.delete(db, mTransactionContext.get(), c);
+                int deleted = rowHandler.delete(db, mTransactionContext.get(), c);
+                count += deleted;
+                if (deleted > 0) {
+                    LogFields.Builder logBuilder = mLogFieldsBuilderHolder.get();
+                    if (logBuilder != null && !TextUtils.isEmpty(mimeType)) {
+                        logBuilder.addMimeType(LogUtils.getMimeTypeEnum(mimeType));
+                    }
+                }
                 mTransactionContext.get().markRawContactDirtyAndChanged(
                         rawContactId, callerIsSyncAdapter);
             }
@@ -3958,9 +4229,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
         // Note that the query will return data according to the access restrictions,
         // so we don't need to worry about deleting data we don't have permission to read.
+        // This method is only used by Legacy API callers (non-sync adapters) so it should not be
+        // allowed to delete read-only rows.
+        String selection = Data._ID + "=? AND " + Data.IS_READ_ONLY + "=0";
         mSelectionArgs1[0] = String.valueOf(dataId);
         Cursor c = queryInternal(Data.CONTENT_URI, DataRowHandler.DataDeleteQuery.COLUMNS,
-                Data._ID + "=?", mSelectionArgs1, null, null);
+                selection, mSelectionArgs1, null, null);
 
         try {
             if (!c.moveToFirst()) {
@@ -3981,7 +4255,14 @@ public class ContactsProvider2 extends AbstractContactsProvider
                         + Lists.newArrayList(allowedMimeTypes));
             }
             DataRowHandler rowHandler = getDataRowHandler(mimeType);
-            return rowHandler.delete(db, mTransactionContext.get(), c);
+            int deleted = rowHandler.delete(db, mTransactionContext.get(), c);
+            if (deleted > 0) {
+                LogFields.Builder logBuilder = mLogFieldsBuilderHolder.get();
+                if (logBuilder != null && !TextUtils.isEmpty(mimeType)) {
+                    logBuilder.addMimeType(LogUtils.getMimeTypeEnum(mimeType));
+                }
+            }
+            return deleted;
         } finally {
             c.close();
         }
@@ -5374,6 +5655,19 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
         values = fixUpUsageColumnsForEdit(values);
 
+        if (!android.app.Flags.messagingLights()) {
+            values.remove(RawContacts.COLOR_FLAGS);
+        }
+
+        if (!android.app.Flags.enableIncomingCallLightColors()) {
+            values.remove(RawContacts.COLOR);
+        } else if (values.containsKey(RawContacts.COLOR)) {
+            String color = values.getAsString(RawContacts.COLOR);
+            if (color != null && !sAllowedColors.contains(color)) {
+                throw new IllegalArgumentException("Invalid color value: " + color);
+            }
+        }
+
         if (values.size() == 0) {
             return 0; // Nothing to update; bail out.
         }
@@ -5495,6 +5789,14 @@ public class ContactsProvider2 extends AbstractContactsProvider
                     mSyncToNetwork |= !callerIsSyncAdapter;
                 }
             }
+            if (values.containsKey(RawContacts.COLOR)
+                    && values.getAsString(RawContacts.COLOR) != null) {
+                aggregator.updateContactColor(rawContactId);
+            }
+            if (values.containsKey(RawContacts.COLOR_FLAGS)
+                    && values.getAsString(RawContacts.COLOR_FLAGS) != null) {
+                aggregator.updateContactColorFlags(rawContactId);
+            }
             if (flagExists(values, RawContacts.SEND_TO_VOICEMAIL)) {
                 aggregator.updateSendToVoicemail(rawContactId);
             }
@@ -5547,7 +5849,16 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 selection, selectionArgs, null, -1 /* directory ID */, null);
         try {
             while(c.moveToNext()) {
-                count += updateData(values, c, callerIsSyncAdapter);
+                int updated = updateData(values, c, callerIsSyncAdapter);
+                count += updated;
+
+                if (updated > 0) {
+                    String mimeTypeStr = c.getString(DataRowHandler.DataUpdateQuery.MIMETYPE);
+                    LogFields.Builder logBuilder = mLogFieldsBuilderHolder.get();
+                    if (logBuilder != null && !TextUtils.isEmpty(mimeTypeStr)) {
+                        logBuilder.addMimeType(LogUtils.getMimeTypeEnum(mimeTypeStr));
+                    }
+                }
             }
         } finally {
             c.close();
@@ -5572,8 +5883,7 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
         final String mimeType = c.getString(DataRowHandler.DataUpdateQuery.MIMETYPE);
 
-        if (android.app.privatecompute.flags.Flags.enablePccFrameworkSupport()
-                && mPccUidChecker.isPrivateComputeCoreUid(Binder.getCallingUid())) {
+        if (mPccUidChecker.isPrivateComputeCoreUid(Binder.getCallingUid())) {
             PccUtils.validateDataWriteForPcc(mimeType);
         }
 
@@ -5636,6 +5946,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
         ContactsDatabaseHelper.copyLongValue(
                 values, RawContacts.PINNED,
                 inputValues, Contacts.PINNED);
+        ContactsDatabaseHelper.copyStringValue(
+                values, RawContacts.COLOR,
+                inputValues, Contacts.COLOR);
+        ContactsDatabaseHelper.copyLongValue(
+                values, RawContacts.COLOR_FLAGS,
+                inputValues, Contacts.COLOR_FLAGS);
 
         if (values.size() == 0) {
             return 0;  // Nothing to update, bail out.
@@ -5692,6 +6008,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
         ContactsDatabaseHelper.copyLongValue(
                 values, RawContacts.PINNED,
                 inputValues, Contacts.PINNED);
+        ContactsDatabaseHelper.copyStringValue(
+                values, RawContacts.COLOR,
+                inputValues, Contacts.COLOR);
+        ContactsDatabaseHelper.copyLongValue(
+                values, RawContacts.COLOR_FLAGS,
+                inputValues, Contacts.COLOR_FLAGS);
 
         values.put(Contacts.CONTACT_LAST_UPDATED_TIMESTAMP,
                 Clock.getInstance().currentTimeMillis());
@@ -6222,8 +6544,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
         try {
             c.moveToPosition(-1);
             while (c.moveToNext()) {
-                final AccountWithDataSet accountWithDataSet = AccountWithDataSet.get(
-                        c.getString(0), c.getString(1), null);
+                final AccountWithDataSet accountWithDataSet =
+                        AccountWithDataSet.get(c.getString(0), c.getString(1), null);
                 if (accountWithDataSet.isLocalAccount()
                         || accountWithDataSet.inSystemAccounts(systemAccounts)) {
                     // Account still exists.
@@ -6231,8 +6553,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 }
 
                 db.execSQL("DELETE FROM " + table +
-                        " WHERE " + accountNameColumn + "=? AND " +
-                        accountTypeColumn + "=?",
+                                " WHERE " + accountNameColumn + "=? AND " +
+                                accountTypeColumn + "=?",
                         new String[] {accountWithDataSet.getAccountName(),
                                 accountWithDataSet.getAccountType()});
             }
@@ -6250,13 +6572,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
     @Override
     public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
             String sortOrder, CancellationSignal cancellationSignal) {
-        LogFields.Builder logBuilder = LogFields.Builder.aLogFields()
-                .setApiType(LogUtils.ApiType.QUERY)
-                .setUriType(sUriMatcher.match(uri))
-                .setCallerIsSyncAdapter(readBooleanQueryParameter(
-                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
-                .setStartNanos(SystemClock.elapsedRealtimeNanos())
-                .setUid(Binder.getCallingUid());
+        LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setApiType(LogUtils.ApiType.QUERY)
+                        .setUriType(sUriMatcher.match(uri))
+                        .setCallerIsSyncAdapter(
+                                readBooleanQueryParameter(
+                                        uri, ContactsContract.CALLER_IS_SYNCADAPTER, false))
+                        .setStartNanos(SystemClock.elapsedRealtimeNanos())
+                        .setUid(Binder.getCallingUid());
 
         Cursor cursor = null;
         try {
@@ -6266,6 +6590,10 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 // Consuming the cursor allows the actual exception (if any) thrown to be
                 // caught in the exception block below.
                 logBuilder.setResultCount(cursor.getCount());
+
+                // MIME type for logging: check URI if the call accesses a specific data table.
+                int mimeTypeEnum = LogUtils.getMimeTypeEnumFromUriMatch(sUriMatcher.match(uri));
+                logBuilder.addMimeType(mimeTypeEnum);
             }
             return cursor;
         } catch (Exception e) {
@@ -6542,6 +6870,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             return null;
         }
 
+        // Reject the request if the authority contains a userId prefix
+        if (ContentProvider.getUserIdFromAuthority(directoryInfo.authority, -1) != -1) {
+            throw new IllegalArgumentException("Directory authority must not contain a userId");
+        }
+
         if (projection == null) {
             projection = getDefaultProjection(uri, isDataProjectionRestricted());
         }
@@ -6550,7 +6883,7 @@ public class ContactsProvider2 extends AbstractContactsProvider
         try {
             if (Flags.stayStopped()
                     && getContext().getPackageManager()
-                                   .isPackageStopped(directoryInfo.packageName)) {
+                    .isPackageStopped(directoryInfo.packageName)) {
                 return new MatrixCursor(projection, 0);
             }
         } catch (NameNotFoundException e) {
@@ -6589,10 +6922,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             // Shouldn't happen, but just in case.
             Log.w(TAG, "getPackageUid() failed", e);
         }
-        final LogFields.Builder logBuilder = LogFields.Builder.aLogFields()
-                .setApiType(LogUtils.ApiType.GAL_CALL)
-                .setUriType(sUriMatcher.match(uri))
-                .setUid(galUid);
+        final LogFields.Builder logBuilder =
+                LogFields.Builder.aLogFields()
+                        .setApiType(LogUtils.ApiType.GAL_CALL)
+                        .setUriType(sUriMatcher.match(uri))
+                        .setUid(galUid);
 
         Cursor cursor = null;
         try {
@@ -6620,7 +6954,9 @@ public class ContactsProvider2 extends AbstractContactsProvider
                             return null;
                         }
                     }
-                    if (pm.checkPermission(WRITE_CONTACTS, packageName) != PERMISSION_GRANTED) {
+                    if (!ManageContactsPermissionHelper
+                            .hasPackagePermissionWithManageContactsFallback(
+                                    getContext(), WRITE_CONTACTS, packageName)) {
                         Log.w(TAG, "Package " + packageName
                                 + " does not have permission for contact lookup queries.");
                         return null;
@@ -6676,6 +7012,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
         }
         // Make sure authority is CP2 not other providers
         validateAuthority(localUri.getAuthority());
+
+        // Strip Directory.CALLER_PACKAGE_PARAM_KEY param, if present, it can be used to spoof the
+        // actual caller by parameter pollution.
+        localUri = stripQueryParameter(localUri, Directory.CALLER_PACKAGE_PARAM_KEY);
+
         // Add the "user-id @" to the URI, and also pass the caller package name.
         final Uri remoteUri = maybeAddUserId(localUri, corpUserId).buildUpon()
                 .appendQueryParameter(Directory.CALLER_PACKAGE_PARAM_KEY, getCallingPackage())
@@ -8454,7 +8795,8 @@ public class ContactsProvider2 extends AbstractContactsProvider
 
     private static final Set<String> MODIFIED_KEY_SET_FOR_ENTERPRISE_FILTER =
             new ArraySet<String>(Arrays.asList(new String[] {
-                ContactsContract.DIRECTORY_PARAM_KEY
+                ContactsContract.DIRECTORY_PARAM_KEY,
+                Directory.CALLER_PACKAGE_PARAM_KEY
             }));
 
     /**
@@ -10101,6 +10443,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
                 return null;
             }
 
+            // Reject the request if the authority contains a userId prefix
+            if (ContentProvider.getUserIdFromAuthority(directoryInfo.authority, -1) != -1) {
+                throw new IllegalArgumentException("Directory authority must not contain a userId");
+            }
+
             final Uri directoryPhotoUri = Uri.parse(uri.getLastPathSegment());
             /*
              * Please read before you modify the below code.
@@ -10289,9 +10636,12 @@ public class ContactsProvider2 extends AbstractContactsProvider
                             insertValues.put(Photo.PHOTO_FILE_ID, photoFileId);
                         }
                         insertValues.put(Photo.PHOTO, processor.getThumbnailPhotoBytes());
-                        insert(RawContacts.CONTENT_URI.buildUpon()
-                                .appendPath(String.valueOf(mRawContactId))
-                                .appendPath(RawContacts.Data.CONTENT_DIRECTORY).build(),
+                        insert(
+                                RawContacts.CONTENT_URI
+                                        .buildUpon()
+                                        .appendPath(String.valueOf(mRawContactId))
+                                        .appendPath(RawContacts.Data.CONTENT_DIRECTORY)
+                                        .build(),
                                 insertValues);
                     }
 
@@ -10299,15 +10649,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
             } catch (IOException e) {
                 throw new RuntimeException(e);
             } finally {
-                IoUtils.closeQuietly(is);
+                libcore.io.IoUtils.closeQuietly(is);
             }
             return null;
         }
     }
 
     /**
-     * Returns an {@link AssetFileDescriptor} backed by the
-     * contents of the given {@link ByteArrayOutputStream}.
+     * Returns an {@link AssetFileDescriptor} backed by the contents of the given {@link
+     * ByteArrayOutputStream}.
      */
     private AssetFileDescriptor buildAssetFileDescriptor(ByteArrayOutputStream stream) {
         try {
@@ -10316,23 +10666,33 @@ public class ContactsProvider2 extends AbstractContactsProvider
             final ParcelFileDescriptor[] fds = ParcelFileDescriptor.createPipe();
             final FileDescriptor outFd = fds[1].getFileDescriptor();
 
-            AsyncTask<Object, Object, Object> task = new AsyncTask<Object, Object, Object>() {
-                @Override
-                protected Object doInBackground(Object... params) {
-                    try (FileOutputStream fout = new FileOutputStream(outFd)) {
-                        fout.write(stream.toByteArray());
-                    } catch (IOException|RuntimeException e) {
-                        Log.w(TAG, "Failure closing pipe", e);
-                    }
-                    IoUtils.closeQuietly(outFd);
-                    return null;
-                }
-            };
-            task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, (Object[])null);
+            WriteStreamTask task = new WriteStreamTask(outFd, stream.toByteArray());
+            task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, (Object[]) null);
 
             return makeAssetFileDescriptor(fds[0]);
         } catch (IOException e) {
             Log.w(TAG, "Problem writing stream into an ParcelFileDescriptor: " + e.toString());
+            return null;
+        }
+    }
+
+    private static class WriteStreamTask extends AsyncTask<Object, Object, Object> {
+        private final FileDescriptor mOutFd;
+        private final byte[] mBytes;
+
+        WriteStreamTask(FileDescriptor outFd, byte[] bytes) {
+            mOutFd = outFd;
+            mBytes = bytes;
+        }
+
+        @Override
+        protected Object doInBackground(Object... params) {
+            try (FileOutputStream fout = new FileOutputStream(mOutFd)) {
+                fout.write(mBytes);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "Failure closing pipe", e);
+            }
+            libcore.io.IoUtils.closeQuietly(mOutFd);
             return null;
         }
     }
@@ -10346,16 +10706,15 @@ public class ContactsProvider2 extends AbstractContactsProvider
     }
 
     /**
-     * Output {@link RawContacts} matching the requested selection in the vCard
-     * format to the given {@link OutputStream}. This method returns silently if
-     * any errors encountered.
+     * Output {@link RawContacts} matching the requested selection in the vCard format to the given
+     * {@link OutputStream}. This method returns silently if any errors encountered.
      */
     private void outputRawContactsAsVCard(
             Uri uri, OutputStream stream, String selection, String[] selectionArgs) {
 
         final Context context = this.getContext();
         int vcardconfig = VCardConfig.VCARD_TYPE_DEFAULT;
-        if(uri.getBooleanQueryParameter(Contacts.QUERY_PARAMETER_VCARD_NO_PHOTO, false)) {
+        if (uri.getBooleanQueryParameter(Contacts.QUERY_PARAMETER_VCARD_NO_PHOTO, false)) {
             vcardconfig |= VCardConfig.FLAG_REFRAIN_IMAGE_EXPORT;
         }
         final VCardComposer composer = new VCardComposer(context, vcardconfig, false);
@@ -10410,9 +10769,11 @@ public class ContactsProvider2 extends AbstractContactsProvider
             case PROFILE_AS_VCARD:
                 return Contacts.CONTENT_VCARD_TYPE;
             case CONTACTS_ID_PHOTO:
+            case CONTACTS_ID_PHOTO_CORP:
             case CONTACTS_LOOKUP_PHOTO:
             case CONTACTS_LOOKUP_ID_PHOTO:
             case CONTACTS_ID_DISPLAY_PHOTO:
+            case CONTACTS_ID_DISPLAY_PHOTO_CORP:
             case CONTACTS_LOOKUP_DISPLAY_PHOTO:
             case CONTACTS_LOOKUP_ID_DISPLAY_PHOTO:
             case RAW_CONTACTS_ID_DISPLAY_PHOTO:
@@ -11243,12 +11604,39 @@ public class ContactsProvider2 extends AbstractContactsProvider
     private boolean canEnforceStrictSqlChecksForQueries() {
         // Strict Sql checks can be enforced when either
         // 1. Call is forwarded from SessionsProvider
-        // 2. The caller is another app (not cp2) not holding READ_CONTACTS + flag is enabled
+        // 2. The caller is another app (not cp2) not holding READ_CONTACTS
         // + caller is compatible with the change.
         return ContactsPickerSessionProvider.sIsForwardedFromSessionsProvider.get()
-                || (getContext().checkCallingOrSelfPermission(READ_PERMISSION) != PERMISSION_GRANTED
-                && enforceStrictSqlChecks()
-                && CompatChanges
-                .isChangeEnabled(ChangeIds.ENFORCE_STRICT_SQL_CHECKS, Binder.getCallingUid()));
+                || (!ManageContactsPermissionHelper
+                                .hasCallerOrSelfPermissionWithManageContactsFallback(
+                                        getContext(), READ_PERMISSION)
+                        && CompatChanges.isChangeEnabled(
+                                ChangeIds.ENFORCE_STRICT_SQL_CHECKS, Binder.getCallingUid()));
+    }
+
+    /**
+     * Strips all query parameters bound to the specified key from the URI.
+     * Returns the original URI if the key is not present or if the URI is opaque.
+     */
+    @NonNull
+    private Uri stripQueryParameter(@NonNull Uri uri, @Nullable String key) {
+        if (key == null || uri.isOpaque()) {
+            return uri;
+        }
+
+        final Set<String> paramNames = uri.getQueryParameterNames();
+        if (!paramNames.contains(key)) {
+            return uri;
+        }
+
+        final Uri.Builder builder = uri.buildUpon().clearQuery();
+        for (String name : paramNames) {
+            if (!key.equals(name)) {
+                for (String value : uri.getQueryParameters(name)) {
+                    builder.appendQueryParameter(name, value);
+                }
+            }
+        }
+        return builder.build();
     }
 }

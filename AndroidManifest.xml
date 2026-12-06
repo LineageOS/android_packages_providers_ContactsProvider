@@ -31,6 +31,10 @@
     <uses-permission android:name="android.permission.SET_DEFAULT_ACCOUNT_FOR_CONTACTS" />
     <!-- Permissions required for persisting jobs across reboots -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Permissions required for dynamically discovering 3P directory apps -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.MANAGE_CONTACTS" />
+    <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
 
 
     <permission
@@ -58,7 +62,29 @@
             android:grantUriPermissions="true"
             android:readPermission="android.permission.READ_CONTACTS"
             android:writePermission="android.permission.WRITE_CONTACTS"
-            android:visibleToInstantApps="true">
+            android:visibleToInstantApps="true"
+            android:featureFlag="!android.security.fix_wm_deadlock_in_content_uri_permission_apis">
+            <path-permission
+                    android:pathPrefix="/search_suggest_query"
+                    android:readPermission="android.permission.GLOBAL_SEARCH" />
+            <path-permission
+                    android:pathPrefix="/search_suggest_shortcut"
+                    android:readPermission="android.permission.GLOBAL_SEARCH" />
+            <path-permission
+                    android:pathPattern="/contacts/.*/photo"
+                    android:readPermission="android.permission.GLOBAL_SEARCH" />
+            <grant-uri-permission android:pathPattern=".*" />
+        </provider>
+
+        <provider android:name="ContactsProvider2"
+            android:authorities="contacts;com.android.contacts"
+            android:label="@string/provider_label"
+            android:multiprocess="false"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:forceUriPermissions="true"
+            android:visibleToInstantApps="true"
+            android:featureFlag="android.security.fix_wm_deadlock_in_content_uri_permission_apis">
             <path-permission
                     android:pathPrefix="/search_suggest_query"
                     android:readPermission="android.permission.GLOBAL_SEARCH" />
@@ -75,8 +101,15 @@
             android:authorities="people;com.android.people"
             android:multiprocess="false"
             android:exported="true"
-            android:featureFlag="com.android.providers.contacts.flags.enable_people_provider">
+            android:featureFlag="android.provider.enable_people_contract">
         </provider>
+
+        <service
+            android:name=".people.maintenance.PeopleMaintenanceJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true"
+            android:featureFlag="android.provider.enable_people_contract"  />
+
 
         <provider android:name="CallLogProvider"
             android:authorities="call_log"
